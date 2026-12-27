@@ -18,7 +18,7 @@
 //   rpc          { name: async (ctx, args) => result }   throw new Error('code') to fail
 //   isAdmin      async (ctx) => boolean
 //   onSignup     async (ctx, user, meta) => void        e.g. create the profile row
-//   storage      { bucket: { public: bool, upload: (ctx, path) => bool, read: (ctx, path) => Promise<bool> } }
+//   storage      { bucket: { public, maxBytes, types, upload: (ctx, path) => bool, read: (ctx, path) => Promise<bool> } }
 //   onConfirm    async (ctx, user) => void        runs once the email is proven (or at sign-up when email isn't set up)
 //   mail         optional async (env, { to, subject, text }); default: Resend when RESEND_API_KEY + MAIL_FROM are set
 //   confirmEmail false to skip email confirmation even when email is set up
@@ -141,15 +141,19 @@ function parseSelect(str) {
   return { plain, embeds };
 }
 
-// Email through Resend's free plan when RESEND_API_KEY and MAIL_FROM are set in Cloudflare.
-async function resendMail(env, { to, subject, text }) {
-  const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify({ from: env.MAIL_FROM, to: [to], subject, text }) });
+// Email through Resend's free plan when RESEND_API_KEY and a sender (MAIL_FROM) are set in Cloudflare.
+const resendMail = (from) => async (env, { to, subject, text }) => {
+  const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify({ from, to: [to], subject, text }) });
   if (!r.ok) throw new DbError('Could not send the email. Please try again later.', 'email_send_failed', 502);
-}
+};
 
 export function createEngine(cfg) {
   const rules = cfg.rules || {};
-  const mailer = (env) => cfg.mail ? cfg.mail : env.RESEND_API_KEY && env.MAIL_FROM ? resendMail : null;
+  const mailer = (env) => {
+    if (cfg.mail) return cfg.mail;
+    const from = env.MAIL_FROM || env.EMAIL_FROM || cfg.mailFrom;
+    return env.RESEND_API_KEY && from ? resendMail(from) : null;
+  };
   const siteBase = (ctx) => String(cfg.siteUrl?.(ctx.env) || ctx.env.SITE_URL || ctx.origin || '').replace(/\/$/, '');
   async function emailLink(ctx, userId, kind, extra = {}) {
     const token = randomB64(32);
@@ -181,9 +185,11 @@ export function createEngine(cfg) {
   };
 
   // ---------- who is asking ----------
-  async function context(env, jar, origin) {
+  async function context(env, jar, origin, service) {
     await setup(env);
     const ctx = { env, db: env.DB, user: null, isAdmin: false, jar, origin };
+    // Server code acting for the site itself (the old service_role key): every rule passes.
+    if (service) { ctx.isAdmin = true; ctx.service = true; return ctx; }
     const token = jar?.get(cookieName);
     const s = token ? await verifyToken(env, token) : null;
     if (s && s.uid) {
@@ -233,8 +239,8 @@ export function createEngine(cfg) {
         case 'neq': sql = `${c} IS NOT ?`; args.push(toDb(f.val, f.col, rule)); break;
         case 'gt': case 'gte': case 'lt': case 'lte':
           sql = `${c} ${{ gt: '>', gte: '>=', lt: '<', lte: '<=' }[f.op]} ?`; args.push(toDb(f.val, f.col, rule)); break;
-        case 'like': sql = `${c} LIKE ?`; args.push(f.val); break;
-        case 'ilike': sql = `LOWER(${c}) LIKE LOWER(?)`; args.push(f.val); break;
+        case 'like': sql = `${c} LIKE ? ESCAPE '\\'`; args.push(f.val); break; // backslash escapes, as in Postgres
+        case 'ilike': sql = `LOWER(${c}) LIKE LOWER(?) ESCAPE '\\'`; args.push(f.val); break;
         case 'is': if (f.val === null || f.val === 'null') sql = `${c} IS NULL`; else { sql = `${c} IS ?`; args.push(toDb(f.val, f.col, rule)); } break;
         case 'in': {
           const vals = Array.isArray(f.val) ? f.val : [];
@@ -452,8 +458,10 @@ export function createEngine(cfg) {
         path = safePath(path);
         if (!b) throw new DbError('Bucket not found', '404', 404);
         if (!ctx.isAdmin && !(b.upload && await b.upload(ctx, path))) throw new DbError('new row violates row-level security policy', '42501', 403);
+        const type = opts.contentType || body?.type || 'application/octet-stream';
+        if (b.types && !b.types.includes(type)) throw new DbError(`mime type ${type} is not supported`, '415', 415);
         if (!opts.upsert && await ctx.db.prepare('SELECT 1 FROM _files WHERE bucket = ? AND path = ?').bind(bucket, path).first()) throw new DbError('The resource already exists', '409', 409);
-        await putFile(ctx, bucket, path, body, opts.contentType || body?.type);
+        await putFile(ctx, bucket, path, body, type);
         return { path, fullPath: `${bucket}/${path}` };
       }),
       remove: wrap(async (ctx, paths) => {
@@ -518,7 +526,7 @@ export function createEngine(cfg) {
       try { return { data: await fn(await ctxP, ...a), error: null }; } catch (e) { return { data: { user: null, session: null }, error: asError(e) }; }
     };
     return {
-      getUser: async () => { const ctx = await ctxP; return { data: { user: ctx.user }, error: ctx.user ? null : { message: 'Auth session missing!', code: 'session_missing' } }; },
+      getUser: async (token) => { const ctx = await ctxP; return { data: { user: ctx.user }, error: ctx.user ? null : { message: 'Auth session missing!', code: 'session_missing' } }; },
       getSession: async () => { const ctx = await ctxP; return { data: { session: ctx.user ? { user: ctx.user } : null }, error: null }; },
       onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
       signInWithPassword: wrap(async (ctx, { email, password }) => {
@@ -622,9 +630,56 @@ export function createEngine(cfg) {
     return { redirect: r.kind === 'recover' ? `${next}#type=recovery` : after };
   }
 
+  // ---------- HTTP API for browser code (see browser.js) ----------
+  // POST /api/d1/db, POST /api/d1/rpc/<name>, GET /api/d1/auth/session,
+  // POST /api/d1/auth/<login|signup|logout|update|recover>,
+  // PUT|DELETE /api/d1/storage/<bucket>/<path>, POST /api/d1/storage/<bucket>/sign
+  async function handleApi(request, env, jar) {
+    const url = new URL(request.url);
+    const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
+    const send = (r) => (r.error ? json({ error: r.error }, r.error.status || 400) : json({ data: r.data ?? null, count: r.count ?? null }));
+    if (request.method !== 'GET') {
+      const origin = request.headers.get('origin');
+      if (origin && origin !== url.origin) return json({ error: { message: 'Cross-site request refused' } }, 403);
+    }
+    const c = client(env, jar, { origin: url.origin });
+    const parts = url.pathname.replace(/^\/api\/d1\/?/, '').split('/');
+    const body = async () => (request.headers.get('content-type') || '').includes('json') ? await request.json().catch(() => ({})) : {};
+    try {
+      if (parts[0] === 'db' && request.method === 'POST') {
+        const q = await body();
+        const query = c.from(q.table);
+        query.q = { table: q.table, action: ['select', 'insert', 'update', 'upsert', 'delete'].includes(q.action) ? q.action : 'select', columns: q.columns || '*', filters: Array.isArray(q.filters) ? q.filters : [], order: Array.isArray(q.order) ? q.order : [], values: q.values, onConflict: q.onConflict, ignoreDuplicates: q.ignoreDuplicates, count: !!q.count, head: !!q.head, limit: q.limit, offset: q.offset, returning: '*' };
+        return send(await query.exec());
+      }
+      if (parts[0] === 'rpc' && request.method === 'POST') return send(await c.rpc(parts[1], await body()));
+      if (parts[0] === 'auth') {
+        const a = parts[1], b = request.method === 'POST' ? await body() : {};
+        if (a === 'session') { const { data } = await c.auth.getSession(); return json({ data: { session: data.session } }); }
+        if (request.method !== 'POST') return json({ error: { message: 'Not found' } }, 404);
+        if (a === 'login') return send(await c.auth.signInWithPassword({ email: b.email, password: b.password }));
+        if (a === 'signup') return send(await c.auth.signUp({ email: b.email, password: b.password, options: { data: b.data || {} } }));
+        if (a === 'logout') return send(await c.auth.signOut());
+        if (a === 'update') return send(await c.auth.updateUser({ password: b.password, data: b.data }));
+        if (a === 'recover') return send(await c.auth.resetPasswordForEmail(b.email, { redirectTo: b.redirectTo }));
+      }
+      if (parts[0] === 'storage') {
+        const bucket = parts[1];
+        const st = c.storage.from(bucket);
+        if (request.method === 'PUT') return send(await st.upload(parts.slice(2).map(decodeURIComponent).join('/'), await request.arrayBuffer(), { contentType: request.headers.get('content-type') || undefined, upsert: url.searchParams.get('upsert') === '1' }));
+        if (request.method === 'DELETE') return send(await st.remove((await body()).paths || []));
+        if (request.method === 'POST' && parts[2] === 'sign') { const b = await body(); return send(await st.createSignedUrls(b.paths || [], b.expiresIn)); }
+      }
+      return json({ error: { message: 'Not found' } }, 404);
+    } catch (e) {
+      const err = asError(e);
+      return json({ error: err }, err.status || 400);
+    }
+  }
+
   // ---------- the client ----------
   function client(env, jar, opts = {}) {
-    const ctxP = context(env, jar, opts.origin);
+    const ctxP = context(env, jar, opts.origin, opts.service);
     return {
       from: (table) => new Query(ctxP, table),
       rpc: async (name, args = {}) => {
@@ -640,5 +695,5 @@ export function createEngine(cfg) {
     };
   }
 
-  return { client, serveFile, authLink, setup, context, run };
+  return { client, serveFile, authLink, handleApi, setup, context, run };
 }
