@@ -12,24 +12,31 @@ Website and customer portal for Dinma Logistics, a China to Nigeria freight busi
 - Admin area: create shipments, update status and weight, add notes, upload photos, read quote requests
 - No online payment, price calculator or automatic messaging (by design)
 
-**Stack:** Next.js 14 (App Router), TypeScript, Supabase (Postgres, Auth, Storage, Row Level Security)
+**Stack:** Next.js (App Router), TypeScript, on Cloudflare Workers through OpenNext, with a Cloudflare D1 database for data, logins and photos. Everything runs on Cloudflare's free plan.
 
 ## Setup
 
-1. Create a project at [supabase.com](https://supabase.com).
-2. Open **SQL Editor** and run these files in order, each as a new query: `supabase/schema.sql`, `supabase/002_incoming_parcels.sql`, `supabase/003_tracking_prefix.sql`.
-3. In **Authentication > Providers > Email**, keep email sign-in on. For launch, leave "Confirm email" on, and set **Authentication > URL Configuration > Site URL** to your live domain.
-4. Copy `.env.example` to `.env.local` and fill in the Supabase URL and anon key (**Project Settings > API**), plus the WhatsApp number and addresses.
-5. Install and run:
+1. Cloudflare dashboard > Workers & Pages > Create > Import a repository > this repo. Build command `npm run build`, deploy command `npx opennextjs-cloudflare deploy`. The D1 database `dinma-logistics` is created and linked on the first deploy, and its tables are made on the first visit.
+2. Worker > Settings > Variables and secrets: add `ADMIN_EMAIL` (your email) and the `NEXT_PUBLIC_*` business details from `.env.example`.
+   Recommended before launch: a free [Resend](https://resend.com) account, then add the secret `RESEND_API_KEY` and the variable `MAIL_FROM` (for example `Dinma Logistics <hello@yourdomain.com>`). That turns on email confirmation for new accounts and password-reset emails. Without it, sign-up works without confirming the email, so shipments only link to an account automatically once email is set up.
+3. Open the site and sign up with the `ADMIN_EMAIL` address. That account is the admin.
+4. Add the Guangzhou staff member: they sign up first, then
    ```bash
-   npm install
-   npm run dev
+   npx wrangler d1 execute dinma-logistics --remote --command "UPDATE profiles SET role = 'admin' WHERE email = 'staff@example.com'"
    ```
-6. Sign up on the site, then make that account the admin in the SQL editor:
-   ```sql
-   update public.profiles set role = 'admin' where email = 'you@example.com';
-   ```
-   Add the Guangzhou staff member the same way (they sign up first, then you promote them).
+5. Local development: `npm install`, then `npm run dev` (uses a local copy of the database).
+
+## Moving the old data from Supabase
+
+With the Supabase project restored, and after opening the new site once:
+
+```bash
+SUPABASE_URL=https://<project>.supabase.co SUPABASE_SERVICE_KEY=<service role key> \
+  node scripts/import-to-d1.mjs > import.sql
+npx wrangler d1 execute dinma-logistics --remote --file import.sql
+```
+
+This copies every table, the customer accounts and the shipment photos. Passwords can't be copied out of Supabase. With email set up (step 2), an existing customer signs up again with the same email, clicks the confirmation link, and keeps their account, shipments and parcels with the new password.
 
 ## How shipments reach customers
 
@@ -37,14 +44,14 @@ An admin creates a shipment for a customer's email. If the customer already has 
 
 ## Security notes
 
-- Access control is enforced in the database with Row Level Security, not only in the UI.
-- Photos live in a private bucket and are shown through short-lived signed URLs.
-- Only the public anon key is used in this app. Never commit `.env.local` or a service role key.
+- Access control is enforced on the server for every query (`src/lib/d1/config.ts`), not only in the UI.
+- Photos are stored privately in D1 and shown through short-lived signed links.
+- Passwords are hashed (PBKDF2) and sign-in is limited to 8 wrong tries per email every 15 minutes.
 - Admin pages and server actions re-check the admin role on every request.
 
 ## Deploy
 
-Works on Vercel, or any host that runs Next.js. Add the same environment variables from `.env.example` in the host's settings, and add your live domain to the Supabase Site URL and redirect list.
+Runs on Cloudflare Workers (see Setup). For a custom domain, add it to Cloudflare and attach it under Worker > Settings > Domains & Routes.
 
 ## Scripts
 

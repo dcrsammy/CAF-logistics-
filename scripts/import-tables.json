@@ -1,0 +1,15 @@
+{
+  "tables": [
+    { "name": "auth.users", "auth": true, "target": "auth_users" },
+    { "name": "profiles" },
+    { "name": "shipments" },
+    { "name": "shipment_events" },
+    { "name": "shipment_photos" },
+    { "name": "quote_requests" },
+    { "name": "incoming_parcels" }
+  ],
+  "buckets": ["shipment-photos"],
+  "after": [
+    "UPDATE seq SET v = MAX(v, (SELECT COALESCE(MAX(CAST(substr(tracking_no, 5) AS INTEGER)), 1000) FROM shipments)) WHERE name = 'shipment'"
+  ]
+}
